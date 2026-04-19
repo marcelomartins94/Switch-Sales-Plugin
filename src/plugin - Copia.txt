@@ -1,0 +1,1244 @@
+"""
+Plugin de Integração Colibri ↔ Switch Sales
+
+Permite consultar créditos de cliente, aplicar descontos e 
+registrar vendas no Switch Sales via API REST.
+"""
+# coding: utf-8
+
+# ===================================================================
+# IMPORTS E CONFIGURAÇÃO INICIAL
+# ===================================================================
+import json
+import os
+import logging
+import requests
+import datetime as dt
+from pathlib import Path
+from typing import Dict, Any
+
+try:
+    from .util import retornar, obter_configuracoes, setup_logger
+    from . import dialogs
+except ImportError:
+    # Fallback para execução local ou se a estrutura de pacotes não for reconhecida
+    from util import retornar, obter_configuracoes, setup_logger
+    import dialogs
+
+try:
+    from colibri import assinar_evento
+except ImportError:
+    def assinar_evento(*args, **kwargs):
+        print(f"WARN: colibri.assinar_evento não encontrado. Chamada com {args}, {kwargs} ignorada.")
+
+# Nome e versão do Plugin, obrigatórios
+PLUGIN_NAME = u'SwitchSalesPlugin'
+PLUGIN_VERSION = '1.0.0'
+
+# Dados do fabricante para o Colibri
+DADOS_FABRICANTE = {
+    "fabricante": {
+        "empresa": "Virtual Consultoria",
+        "desenvolvedor": "Marcelo Martins",
+        "termos_da_licenca": "",
+        "direitos_de_copia": "",
+        "marcas_registradas": "Colibri e Switch Sales são marcas registradas de seus respectivos proprietários.",
+    },
+    "suporte": {
+        "email": "marcelo.martins@virtualconsultoria.com",
+        "url": "www.virtualconsultoria.com",
+        "telefone": "(22)2647-6162"
+    }
+}
+
+# Caminho do log (mesmo diretório do plugin)
+_PLUGIN_DIR = Path(__file__).parent
+_LOG_FPATH = _PLUGIN_DIR / "SwitchSalesPlugin.log"
+
+# Tenta usar setup_logger do util; se não, cria um FileHandler básico
+def _init_logger():
+    try:
+        # Tenta usar a função do util, que pode ter assinaturas diferentes
+        try:
+            lg = setup_logger("SwitchSalesPlugin", _LOG_FPATH)
+        except TypeError:
+            lg = setup_logger("SwitchSalesPlugin")
+        if isinstance(lg, logging.Logger):
+            lg.setLevel(logging.DEBUG)
+            return lg
+    except Exception:
+        pass  # Se falhar, usa a configuração manual abaixo
+
+    # Configuração manual de fallback
+    lg = logging.getLogger("SwitchSalesPlugin")
+    if not lg.handlers:
+        lg.setLevel(logging.DEBUG)
+        fh = logging.FileHandler(_LOG_FPATH, encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s [%(name)s] %(message)s"))
+        lg.addHandler(fh)
+    return lg
+
+logger = _init_logger()
+logger.info("="*50)
+logger.info("Plugin %s v%s inicializado. Logger configurado em %s", PLUGIN_NAME, PLUGIN_VERSION, _LOG_FPATH)
+logger.info("="*50)
+
+
+# variáveis globais do plugin
+_configuracao = {}
+_db_conexao = None
+
+
+# ===================================================================
+# FUNÇÕES OBRIGATÓRIAS DO SDK
+# ===================================================================
+
+def ativar(maquina):
+    """Chamado quando o plugin é ativado em uma máquina."""
+    logger.info("Plugin ativado na máquina: %s", maquina)
+    _carrega_configuracao()
+#    registrar_assinaturas_server()
+
+def configurar(lista):
+    """
+    Exibe diálogo de configuração do plugin.
+    Args:
+        lista: Lista de máquinas do sistema
+    """
+    logger.info("Função 'configurar' chamada.")
+    try:
+        from .config_dialog import show_config_dialog
+        show_config_dialog(None)
+    except Exception as e:
+        logger.exception("Erro ao abrir a janela de configuração.")
+        from tkinter import messagebox
+        messagebox.showerror("Erro", f"Erro ao abrir configurações: {str(e)}")
+
+def desativar(maquina):
+    """Chamado quando o plugin é desativado em uma máquina."""
+    logger.info("Plugin desativado na máquina: %s", maquina)
+    pass
+
+def configurar_db(servidor, banco, usuario, senha, provedor):
+    """Recebe parâmetros da base de dados do Colibri."""
+    logger.debug("configurar_db: servidor=%s banco=%s provedor=%s", servidor, banco, provedor)
+    global _db_conexao
+    _db_conexao = {
+        'servidor': servidor,
+        'banco': banco,
+        'usuario': usuario,
+        'senha': senha,
+        'provedor': provedor
+    }
+    logger.info("DB configurado (provedor=%s, banco=%s)", provedor, banco)
+
+def notificar(evento, contexto):
+    """
+    Notifica o plugin de um evento.
+    Retorna uma mensagem vazia ou texto com feedback.
+    """
+    logger.info("Evento recebido: %s", evento)
+    logger.debug("Contexto recebido: %s", contexto)
+    try:
+        contexto_dict = json.loads(contexto)
+    except Exception:
+        logger.exception("Falha ao decodificar contexto JSON para o evento %s", evento)
+        return ''
+    
+    if evento == "EventoDeCaixa.AguardandoCaixa":
+        logger.debug("Roteando para _handle_evento_aguardando_caixa")
+        return _handle_evento_aguardando_caixa(contexto_dict)
+
+    if evento == "EventoDeCaixa.CaixaFinalizado":
+        logger.debug("Roteando para _handle_caixa_finalizado")
+        return _handle_caixa_finalizado(contexto_dict)
+    
+    logger.debug("Evento não tratado: %s", evento)
+    return ''
+
+def obter_dados_fabricante() -> str:
+    logger.debug("obter_dados_fabricante chamado.")
+    return json.dumps(DADOS_FABRICANTE, ensure_ascii=False)
+
+def obter_dados_licenca(info) -> str:
+    """
+    info chega como string JSON contendo dados da instalação.
+    Basta devolver outro JSON com a chave da extensão.
+    """
+    logger.debug("obter_dados_licenca chamado com: %s", info)
+    return json.dumps({
+        "chave_extensao": "B83D4952-4BFB-4027-84B8-65D7CB4264FE",
+        "sistema": True
+    })
+
+def obter_dados_REST():
+    """Retorna os endpoints REST fornecidos pelo plugin."""
+    logger.debug("obter_dados_REST chamado.")
+    return json.dumps({
+        "endpoints": [
+            {"caminho": "switchsales/status", "metodo": "GET"},
+            {"caminho": "switchsales/cliente", "metodo": "POST"}
+        ]
+    })
+
+def obter_macro(uma_macro):
+    """Retorna o valor de uma macro do plugin."""
+    logger.debug("obter_macro chamado para: %s", uma_macro)
+    macros = {
+        "VERSION": PLUGIN_VERSION,
+        "NAME": PLUGIN_NAME,
+    }
+    return macros.get(uma_macro, '')
+
+def obter_verificacoes():
+    """Retorna verificações para o checklist do Launcher."""
+    logger.debug("obter_verificacoes chamado.")
+    return json.dumps([
+        {"id": "ss_api_connection", "descricao": "Conexão com Switch Sales"}
+    ])
+
+def registrar_assinaturas() -> str:
+    """
+    Lista de eventos que este plugin quer ouvir.
+    """
+    logger.debug("registrar_assinaturas chamado.")
+    return json.dumps([
+        "EventoDeCaixa.AguardandoCaixa",
+        "EventoDeCaixa.CaixaFinalizado"
+    ])
+def registrar_assinaturas_server():
+    """
+    Registra (assina) eventos no servidor Colibri em tempo de execução.
+    Esta função é mantida para compatibilidade, mas a assinatura principal
+    é feita via registrar_assinaturas.
+    """
+    logger.info("Registrando assinaturas de eventos no servidor (runtime).")
+    try:
+        assinar_evento(PLUGIN_NAME, "EventoDeCaixa.AguardandoCaixa")
+        assinar_evento(PLUGIN_NAME, "EventoDeCaixa.CaixaFinalizado")
+        logger.info("Assinaturas de eventos (runtime) solicitadas com sucesso.")
+    except Exception:
+        logger.exception("Erro ao chamar assinar_evento no servidor.")
+
+def registrar_permissoes():
+    """Registra permissões customizadas do plugin."""
+    logger.debug("registrar_permissoes chamado.")
+    return json.dumps({
+        "descricao_plugin": "Integração com Switch Sales",
+        "permissoes": [
+            {
+                "id": "ss_consultar_credito",
+                "descricao": "Consultar crédito de cliente no Switch Sales",
+                "grupos_liberados": []
+            },
+            {
+                "id": "ss_aplicar_desconto",
+                "descricao": "Aplicar desconto via crédito Switch Sales",
+                "grupos_liberados": []
+            }
+        ]
+    })
+
+def tratar_REST(uma_requisicao):
+    """Trata requisições REST direcionadas ao plugin."""
+    logger.info("tratar_REST chamado com: %s", uma_requisicao)
+    req = json.loads(uma_requisicao)
+    
+    uri = req.get('URI', '')
+    command = req.get('Command', 'GET')
+    post_stream = req.get('PostStream', '{}')
+    
+    if '/switchsales/status' in uri and command == 'GET':
+        logger.debug("Endpoint REST /status correspondido.")
+        return json.dumps({"status": "ok", "versao": PLUGIN_VERSION})
+    
+    if '/switchsales/cliente' in uri and command == 'POST':
+        logger.debug("Endpoint REST /cliente correspondido.")
+        payload = json.loads(post_stream)
+        phone = payload.get('phone', '')
+        resultado = _consultar_desconto_switchsales(phone)
+        return json.dumps(resultado)
+    
+    logger.warning("Nenhum endpoint REST correspondido para URI: %s", uri)
+    return json.dumps({"erro": "Endpoint não encontrado"})
+
+def verificar_problemas(id):
+    """Executa uma verificação do checklist."""
+    logger.info("verificar_problemas chamado para id: %s", id)
+    if id == "ss_api_connection":
+        try:
+            _carrega_configuracao()
+            if not _configuracao.get("api_url"):
+                logger.error("Verificação de problemas: API URL não configurada.")
+                return json.dumps({"status": "erro", "mensagem": "API não configurada"})
+            
+            # Usa a função de criar token para um teste mais simples
+            token_info = criar_token_switchsales(
+                _configuracao.get("api_url", ""),
+                _configuracao.get("terminal_id", ""),
+                _configuracao.get("acquirer_id", ""),
+                _configuracao.get("acquirer_pwd", "")
+            )
+            if "error" in token_info:
+                raise RuntimeError(token_info["error"])
+
+            logger.info("Verificação de problemas: Conexão com API OK.")
+            return json.dumps({"status": "ok"})
+        except Exception as e:
+            logger.exception("Verificação de problemas: Falha na conexão com API.")
+            return json.dumps({"status": "erro", "mensagem": str(e)})
+            
+    logger.warning("ID de verificação desconhecido: %s", id)
+    return json.dumps({"status": "desconhecido"})
+
+def verificar_versao(informacao):
+    """
+    Verifica compatibilidade de versão.
+    """
+    logger.debug("verificar_versao chamado com: %s", informacao)
+    return ''
+
+# ===================================================================
+# FUNÇÕES INTERNAS (lógica do plugin)
+# ===================================================================
+
+def _log_http(req_label: str, url: str, headers: dict, payload: dict, resp: requests.Response | None = None):
+    """Função auxiliar para logar detalhes de uma requisição HTTP."""
+    try:
+        logger.debug("--- Início Log HTTP [%s] ---", req_label)
+        logger.debug("Request URL: POST %s", url)
+        logger.debug("Request Headers: %s", headers)
+        logger.debug("Request Payload: %s", json.dumps(payload, ensure_ascii=False, indent=2))
+        if resp is not None:
+            logger.debug("Response Status: %s %s", resp.status_code, resp.reason)
+            logger.debug("Response Body: %s", resp.text)
+        logger.debug("--- Fim Log HTTP [%s] ---", req_label)
+    except Exception:
+        logger.exception("Falha interna ao registrar log HTTP para [%s]", req_label)
+
+def _carrega_configuracao():
+    """Carrega a configuração do arquivo config.json."""
+    global _configuracao
+    arquivo_cfg = _PLUGIN_DIR / 'config.json'
+    if arquivo_cfg.exists():
+        try:
+            with arquivo_cfg.open('r', encoding='utf-8') as f:
+                _configuracao = json.load(f)
+            logger.info("Configuração carregada de %s", arquivo_cfg)
+            logger.debug("Valores da configuração: %s", _configuracao)
+        except Exception:
+            logger.exception("Erro ao ler ou decodificar o arquivo de configuração.")
+            _configuracao = {}
+    else:
+        _configuracao = {}
+        logger.warning("Arquivo de configuração não encontrado em %s. Usando valores vazios.", arquivo_cfg)
+    
+    # Garante que as chaves principais existam
+    _configuracao.setdefault("api_url", "")
+    _configuracao.setdefault("terminal_id", "")
+    _configuracao.setdefault("acquirer_id", "")
+    _configuracao.setdefault("acquirer_pwd", "")
+
+def _salva_configuracao():
+    """Salva a configuração no arquivo config.json."""
+    arquivo_cfg = _PLUGIN_DIR / 'config.json'
+    try:
+        with arquivo_cfg.open('w', encoding='utf-8') as f:
+            json.dump(_configuracao, f, indent=2, ensure_ascii=False)
+        logger.info("Configuração salva em %s", arquivo_cfg)
+    except Exception:
+        logger.exception("Erro ao salvar o arquivo de configuração.")
+
+def criar_token_switchsales(url_base: str, terminal_id: str, acquirer_id: str, acquirer_pass: str, timeout: int = 10) -> dict:
+    """
+    Faz POST para {url_base}/createtoken e retorna dict com 'token' ou {'error': ...}.
+    """
+    logger.info("Tentando obter token da Switch Sales API.")
+    try:
+        url = url_base.rstrip('/') + '/createtoken'
+        payload = {
+            "terminalID": terminal_id,
+            "acquirerID": acquirer_id,
+            "language": "en",
+            "password": acquirer_pass
+        }
+        headers = {"Content-Type": "application/json"}
+        
+        r = requests.post(url, json=payload, headers=headers, timeout=timeout)
+        _log_http("createToken", url, headers, payload, r)
+
+        r.raise_for_status()
+        j = r.json()
+        
+        token = j.get("token") or j.get("accessToken") or j.get("tokenId")
+        if not token and isinstance(j.get("data"), dict):
+            token = j["data"].get("token") or j["data"].get("accessToken") or j["data"].get("tokenId")
+
+        if not token:
+            logger.error("Token não encontrado na resposta da API: %s", j)
+            return {"error": f"Token não encontrado na resposta: {j}"}
+            
+        logger.info("Token obtido com sucesso.")
+        return {"token": token, "raw": j}
+    except requests.HTTPError as e:
+        logger.exception("Erro HTTP ao criar token.")
+        return {"error": f"Erro HTTP {e.response.status_code}: {e.response.text}"}
+    except Exception as e:
+        logger.exception("Erro inesperado ao criar token.")
+        return {"error": str(e)}
+
+def _montar_produtos_para_action(venda):
+    """
+    Monta a lista 'products' esperada pelo Switch Sales a partir dos itens da venda.
+    """
+    products = []
+    total_pcost = 0
+    itens = venda.get("itens", []) if isinstance(venda, dict) else []
+
+    for it in itens:
+        try:
+            price = str(int(round(float(it.get("preco", 0)) * 100)))
+            quantity = str(int(round(float(it.get("quantidade", 1)) * 1000))) # Exemplo: 1.5 -> "1500"
+        except (ValueError, TypeError):
+            price = "0"
+            quantity = "1000"
+
+        p = {
+            "name": str(it.get("descricao", "")),
+            "productId": str(it.get("codigo", "")),
+            "pCost": "0", # Custo do produto, se disponível
+            "price": price,
+            "quantity": quantity,
+            "markupDiscount": "",
+            "tax": "",
+            "barcode": str(it.get("codigo_de_barra", "")),
+            "group": "",
+            "flag": ""
+        }
+        products.append(p)
+    
+    logger.debug("Lista de produtos montada para a API: %s", products)
+    return products, str(total_pcost)
+
+def _enviar_action_4_ou_6(action_type: int, contexto_operacao) -> dict:
+    """
+    Envia ACTION 4 (cartão/misto) ou ACTION 6 (dinheiro) para o Switch Sales.
+    """
+    logger.info("Preparando para enviar ACTION %d.", action_type)
+    _carrega_configuracao()
+    url_base = _configuracao.get("api_url", "").rstrip('/')
+    if not url_base:
+        logger.error("URL da API não configurada para enviar ACTION %d.", action_type)
+        raise RuntimeError("API URL não configurada")
+
+    consumos = contexto_operacao.get("consumos", [])
+    venda = consumos[0].get("venda", {}) if consumos else {}
+    
+    total_amount = contexto_operacao.get("valor_total", 0.0)
+    total_amount_int = str(int(round(float(total_amount) * 100)))
+
+    client_id = venda.get("cliente_id", "")
+    rrn = dt.datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
+    created = dt.datetime.utcnow().isoformat() + "Z"
+
+    products, totalPcost = _montar_produtos_para_action(venda)
+
+    payload = {
+        "actionType": str(action_type),
+        "terminalID": _configuracao.get("terminal_id", ""),
+        "acquirerID": _configuracao.get("acquirer_id", ""),
+        "created": created,
+        "clientID": client_id,
+        "rrn": rrn,
+        "totalAmount": total_amount_int,
+        "additionalData": {
+            "products": products,
+            "totalPcost": totalPcost
+        },
+        "currency": "986", # BRL
+        "authCode": ""
+    }
+
+    url = url_base + '/action' # Endpoint unificado
+    
+    token_info = criar_token_switchsales(
+        _configuracao.get("api_url", ""),
+        _configuracao.get("terminal_id", ""),
+        _configuracao.get("acquirer_id", ""),
+        _configuracao.get("acquirer_pwd", "")
+    )
+    if "error" in token_info:
+        raise RuntimeError(f"Falha ao obter token: {token_info['error']}")
+    
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token_info['token']}"
+    }
+
+    resp = requests.post(url, json=payload, headers=headers, timeout=15)
+    _log_http(f"ACTION{action_type}", url, headers, payload, resp)
+    resp.raise_for_status()
+    return resp.json()
+
+def _handle_caixa_finalizado(contexto_dict) -> str:
+    """
+    Handler para o evento EventoDeCaixa.CaixaFinalizado.
+    """
+    logger.info("Iniciando _handle_caixa_finalizado.")
+    try:
+        operacao = contexto_dict.get("operacao", {})
+        if not operacao.get("consumidor"):
+            logger.info("Venda sem cliente identificado. Nenhuma ação para Switch Sales.")
+            return ''
+
+        meios = [
+            (it.get("meio", {}).get("descricao") or "").strip().lower()
+            for it in operacao.get("caixa", {}).get("itens", [])
+            if it.get("meio")
+        ]
+        
+        action_type = 4 # Padrão para cartão ou misto
+        if meios and all("dinheiro" in m for m in meios):
+            action_type = 6
+        logger.info("Meios de pagamento: %s. ACTION selecionada: %d", meios, action_type)
+
+        _enviar_action_4_ou_6(action_type, operacao)
+        logger.info("_handle_caixa_finalizado concluído com sucesso.")
+        return ''
+
+    except Exception as e:
+        logger.exception("Erro em _handle_caixa_finalizado.")
+        return json.dumps({"erro": str(e)})
+
+def _handle_evento_aguardando_caixa(contexto):
+    """
+    Manipula o evento EventoDeCaixa.AguardandoCaixa para consultar e aplicar descontos.
+    """
+    logger.info("Iniciando _handle_evento_aguardando_caixa.")
+    _carrega_configuracao()
+    
+    try:
+        if not dialogs.pergunta_sim_nao("Switch Sales", "Deseja identificar o cliente para consultar benefícios?"):
+            logger.info("Usuário optou por não identificar cliente.")
+            return ''
+        
+        telefone = dialogs.pedir_telefone("Identificação", "Digite o telefone do cliente:")
+        if not telefone:
+            logger.info("Nenhum telefone informado.")
+            return ''
+        
+        resultado = _consultar_desconto_switchsales(telefone)
+        desconto = float(resultado.get('discount', 0))
+        
+        if desconto > 0:
+            msg_desconto = f"Cliente possui R$ {desconto:,.2f} de crédito. Deseja aplicar?"
+            if dialogs.pergunta_sim_nao("Crédito Disponível", msg_desconto):
+                cliente_id = resultado.get('customerId', '')
+                venda_id = contexto.get('operacao', {}).get('consumos', [{}])[0].get('venda', {}).get('venda_id', '')
+                _informar_uso_desconto(cliente_id, desconto, venda_id)
+                
+                # Retorna JSON para o Colibri aplicar o desconto
+                return json.dumps({
+                    "retornos": [{
+                        "comando": "AdicionarDesconto",
+                        "parametros": {
+                            "valor": desconto,
+                            "percentual": 0,
+                            "motivo": "Crédito Switch Sales"
+                        }
+                    }]
+                })
+        else:
+            dialogs.mostrar_mensagem("Informação", "Cliente não possui crédito disponível.")
+    
+    except Exception as e:
+        logger.exception("Erro durante o fluxo de consulta de desconto.")
+        dialogs.mostrar_mensagem("Erro", f"Erro ao consultar Switch Sales: {e}")
+    
+    return ''
+
+def _consultar_desconto_switchsales(telefone):
+    """ACTION 3 - Consulta desconto disponível do cliente."""
+    logger.info("ACTION 3 - Consultando desconto para o telefone: %s", telefone)
+    _carrega_configuracao()
+
+    token_info = criar_token_switchsales(
+        _configuracao.get("api_url",""),
+        _configuracao.get("terminal_id",""),
+        _configuracao.get("acquirer_id",""),
+        _configuracao.get("acquirer_pwd","")
+    )
+    if "error" in token_info:
+        raise RuntimeError(f"Falha ao obter token: {token_info['error']}")
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token_info['token']}"
+    }
+
+    body = {
+        "actionType": 3,
+        "payload": {"phone": telefone}
+    }
+
+    url = _configuracao.get("api_url", "").rstrip('/') + '/action'
+    resp = requests.post(url, json=body, headers=headers, timeout=15)
+    _log_http("ACTION3", url, headers, body, resp)
+    resp.raise_for_status()
+    return resp.json()
+
+def _informar_uso_desconto(cliente_id, valor, venda_id):
+    """ACTION 8 - Informa uso do desconto."""
+    logger.info("ACTION 8 - Informando uso de desconto: cliente=%s, valor=%s, venda=%s", cliente_id, valor, venda_id)
+    _carrega_configuracao()
+    
+    token_info = criar_token_switchsales(
+        _configuracao.get("api_url",""),
+        _configuracao.get("terminal_id",""),
+        _configuracao.get("acquirer_id",""),
+        _configuracao.get("acquirer_pwd","")
+    )
+    if "error" in token_info:
+        raise RuntimeError(f"Falha ao obter token: {token_info['error']}")
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token_info['token']}"
+    }
+
+    body = {
+        "actionType": 8,
+        "payload": {
+            "customerId": cliente_id,
+            "amount": valor,
+            "saleId": venda_id
+        }
+    }
+
+    url = _configuracao.get("api_url", "").rstrip('/') + '/action'
+    resp = requests.post(url, json=body, headers=headers, timeout=15)
+    _log_http("ACTION8", url, headers, body, resp)
+    resp.raise_for_status()
+    return resp.json()
+# filepath: c:\projetos-colibri-sdk\SwitchSalesPlugin\src\plugin.py
+"""
+Plugin de Integração Colibri ↔ Switch Sales
+
+Permite consultar créditos de cliente, aplicar descontos e 
+registrar vendas no Switch Sales via API REST.
+"""
+# coding: utf-8
+
+# ===================================================================
+# IMPORTS E CONFIGURAÇÃO INICIAL
+# ===================================================================
+import json
+import os
+import logging
+import requests
+import datetime as dt
+from pathlib import Path
+from typing import Dict, Any
+
+try:
+    from .util import retornar, obter_configuracoes, setup_logger
+    from . import dialogs
+except ImportError:
+    # Fallback para execução local ou se a estrutura de pacotes não for reconhecida
+    from util import retornar, obter_configuracoes, setup_logger
+    import dialogs
+
+try:
+    from colibri import assinar_evento
+except ImportError:
+    def assinar_evento(*args, **kwargs):
+        print(f"WARN: colibri.assinar_evento não encontrado. Chamada com {args}, {kwargs} ignorada.")
+
+# Nome e versão do Plugin, obrigatórios
+PLUGIN_NAME = u'SwitchSalesPlugin'
+PLUGIN_VERSION = '1.0.0'
+
+# Dados do fabricante para o Colibri
+DADOS_FABRICANTE = {
+    "fabricante": {
+        "empresa": "Virtual Consultoria",
+        "desenvolvedor": "Marcelo Martins",
+        "termos_da_licenca": "",
+        "direitos_de_copia": "",
+        "marcas_registradas": "Colibri e Switch Sales são marcas registradas de seus respectivos proprietários.",
+    },
+    "suporte": {
+        "email": "marcelo.martins@virtualconsultoria.com",
+        "url": "www.virtualconsultoria.com",
+        "telefone": "(22)2647-6162"
+    }
+}
+
+# Caminho do log (mesmo diretório do plugin)
+_PLUGIN_DIR = Path(__file__).parent
+_LOG_FPATH = _PLUGIN_DIR / "SwitchSalesPlugin.log"
+
+# Tenta usar setup_logger do util; se não, cria um FileHandler básico
+def _init_logger():
+    try:
+        # Tenta usar a função do util, que pode ter assinaturas diferentes
+        try:
+            lg = setup_logger("SwitchSalesPlugin", _LOG_FPATH)
+        except TypeError:
+            lg = setup_logger("SwitchSalesPlugin")
+        if isinstance(lg, logging.Logger):
+            lg.setLevel(logging.DEBUG)
+            return lg
+    except Exception:
+        pass  # Se falhar, usa a configuração manual abaixo
+
+    # Configuração manual de fallback
+    lg = logging.getLogger("SwitchSalesPlugin")
+    if not lg.handlers:
+        lg.setLevel(logging.DEBUG)
+        fh = logging.FileHandler(_LOG_FPATH, encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s [%(name)s] %(message)s"))
+        lg.addHandler(fh)
+    return lg
+
+logger = _init_logger()
+logger.info("="*50)
+logger.info("Plugin %s v%s inicializado. Logger configurado em %s", PLUGIN_NAME, PLUGIN_VERSION, _LOG_FPATH)
+logger.info("="*50)
+
+
+# variáveis globais do plugin
+_configuracao = {}
+_db_conexao = None
+
+
+# ===================================================================
+# FUNÇÕES OBRIGATÓRIAS DO SDK
+# ===================================================================
+
+def ativar(maquina):
+    """Chamado quando o plugin é ativado em uma máquina."""
+    logger.info("Plugin ativado na máquina: %s", maquina)
+    _carrega_configuracao()
+    registrar_assinaturas_server()
+
+def configurar(lista):
+    """
+    Exibe diálogo de configuração do plugin.
+    Args:
+        lista: Lista de máquinas do sistema
+    """
+    logger.info("Função 'configurar' chamada.")
+    try:
+        from .config_dialog import show_config_dialog
+        show_config_dialog(None)
+    except Exception as e:
+        logger.exception("Erro ao abrir a janela de configuração.")
+        from tkinter import messagebox
+        messagebox.showerror("Erro", f"Erro ao abrir configurações: {str(e)}")
+
+def desativar(maquina):
+    """Chamado quando o plugin é desativado em uma máquina."""
+    logger.info("Plugin desativado na máquina: %s", maquina)
+    pass
+
+def configurar_db(servidor, banco, usuario, senha, provedor):
+    """Recebe parâmetros da base de dados do Colibri."""
+    logger.debug("configurar_db: servidor=%s banco=%s provedor=%s", servidor, banco, provedor)
+    global _db_conexao
+    _db_conexao = {
+        'servidor': servidor,
+        'banco': banco,
+        'usuario': usuario,
+        'senha': senha,
+        'provedor': provedor
+    }
+    logger.info("DB configurado (provedor=%s, banco=%s)", provedor, banco)
+
+def notificar(evento, contexto):
+    """
+    Notifica o plugin de um evento.
+    Retorna uma mensagem vazia ou texto com feedback.
+    """
+    logger.info("Evento recebido: %s", evento)
+    logger.debug("Contexto recebido: %s", contexto)
+    try:
+        contexto_dict = json.loads(contexto)
+    except Exception:
+        logger.exception("Falha ao decodificar contexto JSON para o evento %s", evento)
+        return ''
+    
+    if evento == "EventoDeCaixa.AguardandoCaixa":
+        logger.debug("Roteando para _handle_evento_aguardando_caixa")
+        return _handle_evento_aguardando_caixa(contexto_dict)
+
+    if evento == "EventoDeCaixa.CaixaFinalizado":
+        logger.debug("Roteando para _handle_caixa_finalizado")
+        return _handle_caixa_finalizado(contexto_dict)
+    
+    logger.debug("Evento não tratado: %s", evento)
+    return ''
+
+def obter_dados_fabricante() -> str:
+    logger.debug("obter_dados_fabricante chamado.")
+    return json.dumps(DADOS_FABRICANTE, ensure_ascii=False)
+
+def obter_dados_licenca(info) -> str:
+    """
+    info chega como string JSON contendo dados da instalação.
+    Basta devolver outro JSON com a chave da extensão.
+    """
+    logger.debug("obter_dados_licenca chamado com: %s", info)
+    return json.dumps({
+        "chave_extensao": "B83D4952-4BFB-4027-84B8-65D7CB4264FE",
+        "sistema": True
+    })
+
+def obter_dados_REST():
+    """Retorna os endpoints REST fornecidos pelo plugin."""
+    logger.debug("obter_dados_REST chamado.")
+    return json.dumps({
+        "endpoints": [
+            {"caminho": "switchsales/status", "metodo": "GET"},
+            {"caminho": "switchsales/cliente", "metodo": "POST"}
+        ]
+    })
+
+def obter_macro(uma_macro):
+    """Retorna o valor de uma macro do plugin."""
+    logger.debug("obter_macro chamado para: %s", uma_macro)
+    macros = {
+        "VERSION": PLUGIN_VERSION,
+        "NAME": PLUGIN_NAME,
+    }
+    return macros.get(uma_macro, '')
+
+def obter_verificacoes():
+    """Retorna verificações para o checklist do Launcher."""
+    logger.debug("obter_verificacoes chamado.")
+    return json.dumps([
+        {"id": "ss_api_connection", "descricao": "Conexão com Switch Sales"}
+    ])
+
+def registrar_assinaturas() -> str:
+    """
+    Lista de eventos que este plugin quer ouvir.
+    """
+    logger.debug("registrar_assinaturas chamado.")
+    return json.dumps([
+        "EventoDeCaixa.AguardandoCaixa",
+        "EventoDeCaixa.CaixaFinalizado"
+    ])
+
+def registrar_assinaturas_server():
+    """
+    Registra (assina) eventos no servidor Colibri em tempo de execução.
+    """
+    logger.info("Registrando assinaturas de eventos no servidor.")
+    try:
+        assinar_evento(PLUGIN_NAME, "EventoDeCaixa.AguardandoCaixa")
+        assinar_evento(PLUGIN_NAME, "EventoDeCaixa.CaixaFinalizado")
+        logger.info("Assinaturas de eventos registradas com sucesso.")
+    except Exception:
+        logger.exception("Erro ao chamar assinar_evento no servidor.")
+
+def registrar_permissoes():
+    """Registra permissões customizadas do plugin."""
+    logger.debug("registrar_permissoes chamado.")
+    return json.dumps({
+        "descricao_plugin": "Integração com Switch Sales",
+        "permissoes": [
+            {
+                "id": "ss_consultar_credito",
+                "descricao": "Consultar crédito de cliente no Switch Sales",
+                "grupos_liberados": []
+            },
+            {
+                "id": "ss_aplicar_desconto",
+                "descricao": "Aplicar desconto via crédito Switch Sales",
+                "grupos_liberados": []
+            }
+        ]
+    })
+
+def tratar_REST(uma_requisicao):
+    """Trata requisições REST direcionadas ao plugin."""
+    logger.info("tratar_REST chamado com: %s", uma_requisicao)
+    req = json.loads(uma_requisicao)
+    
+    uri = req.get('URI', '')
+    command = req.get('Command', 'GET')
+    post_stream = req.get('PostStream', '{}')
+    
+    if '/switchsales/status' in uri and command == 'GET':
+        logger.debug("Endpoint REST /status correspondido.")
+        return json.dumps({"status": "ok", "versao": PLUGIN_VERSION})
+    
+    if '/switchsales/cliente' in uri and command == 'POST':
+        logger.debug("Endpoint REST /cliente correspondido.")
+        payload = json.loads(post_stream)
+        phone = payload.get('phone', '')
+        resultado = _consultar_desconto_switchsales(phone)
+        return json.dumps(resultado)
+    
+    logger.warning("Nenhum endpoint REST correspondido para URI: %s", uri)
+    return json.dumps({"erro": "Endpoint não encontrado"})
+
+def verificar_problemas(id):
+    """Executa uma verificação do checklist."""
+    logger.info("verificar_problemas chamado para id: %s", id)
+    if id == "ss_api_connection":
+        try:
+            _carrega_configuracao()
+            if not _configuracao.get("api_url"):
+                logger.error("Verificação de problemas: API URL não configurada.")
+                return json.dumps({"status": "erro", "mensagem": "API não configurada"})
+            
+            # Usa a função de criar token para um teste mais simples
+            token_info = criar_token_switchsales(
+                _configuracao.get("api_url", ""),
+                _configuracao.get("terminal_id", ""),
+                _configuracao.get("acquirer_id", ""),
+                _configuracao.get("acquirer_pwd", "")
+            )
+            if "error" in token_info:
+                raise RuntimeError(token_info["error"])
+
+            logger.info("Verificação de problemas: Conexão com API OK.")
+            return json.dumps({"status": "ok"})
+        except Exception as e:
+            logger.exception("Verificação de problemas: Falha na conexão com API.")
+            return json.dumps({"status": "erro", "mensagem": str(e)})
+            
+    logger.warning("ID de verificação desconhecido: %s", id)
+    return json.dumps({"status": "desconhecido"})
+
+def verificar_versao(informacao):
+    """
+    Verifica compatibilidade de versão.
+    """
+    logger.debug("verificar_versao chamado com: %s", informacao)
+    return ''
+
+# ===================================================================
+# FUNÇÕES INTERNAS (lógica do plugin)
+# ===================================================================
+
+def _log_http(req_label: str, url: str, headers: dict, payload: dict, resp: requests.Response | None = None):
+    """Função auxiliar para logar detalhes de uma requisição HTTP."""
+    try:
+        logger.debug("--- Início Log HTTP [%s] ---", req_label)
+        logger.debug("Request URL: POST %s", url)
+        logger.debug("Request Headers: %s", headers)
+        logger.debug("Request Payload: %s", json.dumps(payload, ensure_ascii=False, indent=2))
+        if resp is not None:
+            logger.debug("Response Status: %s %s", resp.status_code, resp.reason)
+            logger.debug("Response Body: %s", resp.text)
+        logger.debug("--- Fim Log HTTP [%s] ---", req_label)
+    except Exception:
+        logger.exception("Falha interna ao registrar log HTTP para [%s]", req_label)
+
+def _carrega_configuracao():
+    """Carrega a configuração do arquivo config.json."""
+    global _configuracao
+    arquivo_cfg = _PLUGIN_DIR / 'config.json'
+    if arquivo_cfg.exists():
+        try:
+            with arquivo_cfg.open('r', encoding='utf-8') as f:
+                _configuracao = json.load(f)
+            logger.info("Configuração carregada de %s", arquivo_cfg)
+            logger.debug("Valores da configuração: %s", _configuracao)
+        except Exception:
+            logger.exception("Erro ao ler ou decodificar o arquivo de configuração.")
+            _configuracao = {}
+    else:
+        _configuracao = {}
+        logger.warning("Arquivo de configuração não encontrado em %s. Usando valores vazios.", arquivo_cfg)
+    
+    # Garante que as chaves principais existam
+    _configuracao.setdefault("api_url", "")
+    _configuracao.setdefault("terminal_id", "")
+    _configuracao.setdefault("acquirer_id", "")
+    _configuracao.setdefault("acquirer_pwd", "")
+
+def _salva_configuracao():
+    """Salva a configuração no arquivo config.json."""
+    arquivo_cfg = _PLUGIN_DIR / 'config.json'
+    try:
+        with arquivo_cfg.open('w', encoding='utf-8') as f:
+            json.dump(_configuracao, f, indent=2, ensure_ascii=False)
+        logger.info("Configuração salva em %s", arquivo_cfg)
+    except Exception:
+        logger.exception("Erro ao salvar o arquivo de configuração.")
+
+def criar_token_switchsales(url_base: str, terminal_id: str, acquirer_id: str, acquirer_pass: str, timeout: int = 10) -> dict:
+    """
+    Faz POST para {url_base}/createtoken e retorna dict com 'token' ou {'error': ...}.
+    """
+    logger.info("Tentando obter token da Switch Sales API.")
+    try:
+        url = url_base.rstrip('/') + '/createtoken'
+        payload = {
+            "terminalID": terminal_id,
+            "acquirerID": acquirer_id,
+            "language": "en",
+            "password": acquirer_pass
+        }
+        headers = {"Content-Type": "application/json"}
+        
+        r = requests.post(url, json=payload, headers=headers, timeout=timeout)
+        _log_http("createToken", url, headers, payload, r)
+
+        r.raise_for_status()
+        j = r.json()
+        
+        token = j.get("token") or j.get("accessToken") or j.get("tokenId")
+        if not token and isinstance(j.get("data"), dict):
+            token = j["data"].get("token") or j["data"].get("accessToken") or j["data"].get("tokenId")
+
+        if not token:
+            logger.error("Token não encontrado na resposta da API: %s", j)
+            return {"error": f"Token não encontrado na resposta: {j}"}
+            
+        logger.info("Token obtido com sucesso.")
+        return {"token": token, "raw": j}
+    except requests.HTTPError as e:
+        logger.exception("Erro HTTP ao criar token.")
+        return {"error": f"Erro HTTP {e.response.status_code}: {e.response.text}"}
+    except Exception as e:
+        logger.exception("Erro inesperado ao criar token.")
+        return {"error": str(e)}
+
+def _montar_produtos_para_action(venda):
+    """
+    Monta a lista 'products' esperada pelo Switch Sales a partir dos itens da venda.
+    """
+    products = []
+    total_pcost = 0
+    itens = venda.get("itens", []) if isinstance(venda, dict) else []
+
+    for it in itens:
+        try:
+            price = str(int(round(float(it.get("preco", 0)) * 100)))
+            quantity = str(int(round(float(it.get("quantidade", 1)) * 1000))) # Exemplo: 1.5 -> "1500"
+        except (ValueError, TypeError):
+            price = "0"
+            quantity = "1000"
+
+        p = {
+            "name": str(it.get("descricao", "")),
+            "productId": str(it.get("codigo", "")),
+            "pCost": "0", # Custo do produto, se disponível
+            "price": price,
+            "quantity": quantity,
+            "markupDiscount": "",
+            "tax": "",
+            "barcode": str(it.get("codigo_de_barra", "")),
+            "group": "",
+            "flag": ""
+        }
+        products.append(p)
+    
+    logger.debug("Lista de produtos montada para a API: %s", products)
+    return products, str(total_pcost)
+
+def _enviar_action_4_ou_6(action_type: int, contexto_operacao) -> dict:
+    """
+    Envia ACTION 4 (cartão/misto) ou ACTION 6 (dinheiro) para o Switch Sales.
+    """
+    logger.info("Preparando para enviar ACTION %d.", action_type)
+    _carrega_configuracao()
+    url_base = _configuracao.get("api_url", "").rstrip('/')
+    if not url_base:
+        logger.error("URL da API não configurada para enviar ACTION %d.", action_type)
+        raise RuntimeError("API URL não configurada")
+
+    consumos = contexto_operacao.get("consumos", [])
+    venda = consumos[0].get("venda", {}) if consumos else {}
+    
+    total_amount = contexto_operacao.get("valor_total", 0.0)
+    total_amount_int = str(int(round(float(total_amount) * 100)))
+
+    client_id = venda.get("cliente_id", "")
+    rrn = dt.datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
+    created = dt.datetime.utcnow().isoformat() + "Z"
+
+    products, totalPcost = _montar_produtos_para_action(venda)
+
+    payload = {
+        "actionType": str(action_type),
+        "terminalID": _configuracao.get("terminal_id", ""),
+        "acquirerID": _configuracao.get("acquirer_id", ""),
+        "created": created,
+        "clientID": client_id,
+        "rrn": rrn,
+        "totalAmount": total_amount_int,
+        "additionalData": {
+            "products": products,
+            "totalPcost": totalPcost
+        },
+        "currency": "986", # BRL
+        "authCode": ""
+    }
+
+    url = url_base + '/action' # Endpoint unificado
+    
+    token_info = criar_token_switchsales(
+        _configuracao.get("api_url", ""),
+        _configuracao.get("terminal_id", ""),
+        _configuracao.get("acquirer_id", ""),
+        _configuracao.get("acquirer_pwd", "")
+    )
+    if "error" in token_info:
+        raise RuntimeError(f"Falha ao obter token: {token_info['error']}")
+    
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token_info['token']}"
+    }
+
+    resp = requests.post(url, json=payload, headers=headers, timeout=15)
+    _log_http(f"ACTION{action_type}", url, headers, payload, resp)
+    resp.raise_for_status()
+    return resp.json()
+
+def _handle_caixa_finalizado(contexto_dict) -> str:
+    """
+    Handler para o evento EventoDeCaixa.CaixaFinalizado.
+    """
+    logger.info("Iniciando _handle_caixa_finalizado.")
+    try:
+        operacao = contexto_dict.get("operacao", {})
+        if not operacao.get("consumidor"):
+            logger.info("Venda sem cliente identificado. Nenhuma ação para Switch Sales.")
+            return ''
+
+        meios = [
+            (it.get("meio", {}).get("descricao") or "").strip().lower()
+            for it in operacao.get("caixa", {}).get("itens", [])
+            if it.get("meio")
+        ]
+        
+        action_type = 4 # Padrão para cartão ou misto
+        if meios and all("dinheiro" in m for m in meios):
+            action_type = 6
+        logger.info("Meios de pagamento: %s. ACTION selecionada: %d", meios, action_type)
+
+        _enviar_action_4_ou_6(action_type, operacao)
+        logger.info("_handle_caixa_finalizado concluído com sucesso.")
+        return ''
+
+    except Exception as e:
+        logger.exception("Erro em _handle_caixa_finalizado.")
+        return json.dumps({"erro": str(e)})
+
+def _handle_evento_aguardando_caixa(contexto):
+    """
+    Manipula o evento EventoDeCaixa.AguardandoCaixa para consultar e aplicar descontos.
+    """
+    logger.info("Iniciando _handle_evento_aguardando_caixa.")
+    _carrega_configuracao()
+    
+    try:
+        if not dialogs.pergunta_sim_nao("Switch Sales", "Deseja identificar o cliente para consultar benefícios?"):
+            logger.info("Usuário optou por não identificar cliente.")
+            return ''
+        
+        telefone = dialogs.pedir_telefone("Identificação", "Digite o telefone do cliente:")
+        if not telefone:
+            logger.info("Nenhum telefone informado.")
+            return ''
+        
+        resultado = _consultar_desconto_switchsales(telefone)
+        desconto = float(resultado.get('discount', 0))
+        
+        if desconto > 0:
+            msg_desconto = f"Cliente possui R$ {desconto:,.2f} de crédito. Deseja aplicar?"
+            if dialogs.pergunta_sim_nao("Crédito Disponível", msg_desconto):
+                cliente_id = resultado.get('customerId', '')
+                venda_id = contexto.get('operacao', {}).get('consumos', [{}])[0].get('venda', {}).get('venda_id', '')
+                _informar_uso_desconto(cliente_id, desconto, venda_id)
+                
+                # Retorna JSON para o Colibri aplicar o desconto
+                return json.dumps({
+                    "retornos": [{
+                        "comando": "AdicionarDesconto",
+                        "parametros": {
+                            "valor": desconto,
+                            "percentual": 0,
+                            "motivo": "Crédito Switch Sales"
+                        }
+                    }]
+                })
+        else:
+            dialogs.mostrar_mensagem("Informação", "Cliente não possui crédito disponível.")
+    
+    except Exception as e:
+        logger.exception("Erro durante o fluxo de consulta de desconto.")
+        dialogs.mostrar_mensagem("Erro", f"Erro ao consultar Switch Sales: {e}")
+    
+    return ''
+
+def _consultar_desconto_switchsales(telefone):
+    """ACTION 3 - Consulta desconto disponível do cliente."""
+    logger.info("ACTION 3 - Consultando desconto para o telefone: %s", telefone)
+    _carrega_configuracao()
+
+    token_info = criar_token_switchsales(
+        _configuracao.get("api_url",""),
+        _configuracao.get("terminal_id",""),
+        _configuracao.get("acquirer_id",""),
+        _configuracao.get("acquirer_pwd","")
+    )
+    if "error" in token_info:
+        raise RuntimeError(f"Falha ao obter token: {token_info['error']}")
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token_info['token']}"
+    }
+
+    body = {
+        "actionType": 3,
+        "payload": {"phone": telefone}
+    }
+
+    url = _configuracao.get("api_url", "").rstrip('/') + '/action'
+    resp = requests.post(url, json=body, headers=headers, timeout=15)
+    _log_http("ACTION3", url, headers, body, resp)
+    resp.raise_for_status()
+    return resp.json()
+
+def _informar_uso_desconto(cliente_id, valor, venda_id):
+    """ACTION 8 - Informa uso do desconto."""
+    logger.info("ACTION 8 - Informando uso de desconto: cliente=%s, valor=%s, venda=%s", cliente_id, valor, venda_id)
+    _carrega_configuracao()
+    
+    token_info = criar_token_switchsales(
+        _configuracao.get("api_url",""),
+        _configuracao.get("terminal_id",""),
+        _configuracao.get("acquirer_id",""),
+        _configuracao.get("acquirer_pwd","")
+    )
+    if "error" in token_info:
+        raise RuntimeError(f"Falha ao obter token: {token_info['error']}")
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token_info['token']}"
+    }
+
+    body = {
+        "actionType": 8,
+        "payload": {
+            "customerId": cliente_id,
+            "amount": valor,
+            "saleId": venda_id
+        }
+    }
+
+    url = _configuracao.get("api_url", "").rstrip('/') + '/action'
+    resp = requests.post(url, json=body, headers=headers, timeout=15)
+    _log_http("ACTION8", url, headers, body, resp)
+    resp.raise_for_status()
+    return resp.json()
